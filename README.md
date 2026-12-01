@@ -52,4 +52,4 @@ npm run build
 
 Os testes cobrem autenticação, revogação de sessão, limite de tentativas, pareamento, separação dos tokens, lista de apps, expiração, confirmação e prevenção de repetição de comandos.
 
-Projeto beta. Antes de uso diário, valide o agente no Windows, o consumo de RAM, o comportamento dos drivers de GPU e o Wake-on-LAN da sua placa.
+Antes do uso diário, valide o agente no Windows, o consumo de RAM, o comportamento dos drivers de GPU e o Wake-on-LAN da sua placa.
