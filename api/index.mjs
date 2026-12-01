@@ -1,0 +1,3 @@
+import{BlobStore}from'../server/store.mjs';import{createApp}from'../server/app.mjs';
+export const config={api:{bodyParser:false}};
+export default async function handler(req,res){const route=new URL(req.url,'https://local').searchParams.get('route');if(route)req.url=['agent','relay','screen'].includes(route)?'/'+route:'/api/'+route;if(!process.env.MTR_ORIGIN||!process.env.BLOB_READ_WRITE_TOKEN){res.writeHead(503,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify({error:'Configure MTR_ORIGIN e armazenamento privado na Vercel. A demonstração continua disponível.'}));return}return createApp({store:new BlobStore(),setupKey:process.env.MTR_SETUP_KEY,origin:process.env.MTR_ORIGIN})(req,res)}

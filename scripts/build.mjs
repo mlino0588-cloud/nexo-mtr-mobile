@@ -1,0 +1,1 @@
+import{readFile}from'node:fs/promises';for(const f of['index.html','app.js','style.css','manifest.webmanifest','sw.js','nexo-flower.jpg'])await readFile('public/'+f);console.log('PWA assets validated. Vercel builds api/index.mjs separately.');
