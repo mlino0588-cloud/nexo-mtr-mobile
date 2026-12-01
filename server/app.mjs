@@ -399,7 +399,7 @@ export function createApp({ store, origin = 'http://localhost:8787' }) {
       response.writeHead(output.status);
       response.end(output.binary || JSON.stringify(output.json));
     } catch (error) {
-      console.error('MTR request failed:', error.name);
+      console.error('MTR request failed:', error.name, error.message);
       response.writeHead(503, { 'Content-Type': 'application/json' });
       response.end(JSON.stringify({ error: 'Serviço indisponível. Verifique a configuração do servidor.' }));
     }
