@@ -65,6 +65,7 @@ test('binary telemetry rejects truncation, trailing bytes and wrong version', ()
 test('registration creates isolated accounts and rejects duplicate usernames', async t => {
   const { request, createAccount, login } = await fixture(t);
   assert.equal((await request('/api/state')).status, 401);
+  assert.equal((await request('/api/setup', { username: 'shortpass', password: '1234567' })).status, 400);
   await createAccount('Owner');
   assert.equal((await request('/api/setup', { username: 'owner', password })).status, 409);
   await createAccount('Partner');
@@ -103,8 +104,7 @@ test('short pairing code is single-use and agent access is isolated', async t =>
   const { store, request, createAccount, login } = await fixture(t);
   await createAccount();
   const cookie = await login();
-  assert.equal((await request('/api/pair', { password: 'bad' }, cookie)).status, 403);
-  const pair = await (await request('/api/pair', { password }, cookie)).json();
+  const pair = await (await request('/api/pair', {}, cookie)).json();
   assert.match(pair.code, /^[A-Z2-9]{10}$/);
   const claim = await request('/api/claim', { code: pair.code }, null, { 'X-MTR-Installer': '1' });
   assert.equal(claim.status, 200);
@@ -121,7 +121,7 @@ test('allowlist, queue, result acknowledgement and replay protection', async t =
   const { store, request, createAccount, login } = await fixture(t);
   await createAccount();
   const cookie = await login();
-  const pair = await (await request('/api/pair', { password }, cookie)).json();
+  const pair = await (await request('/api/pair', {}, cookie)).json();
   const claimed = await (await request('/api/claim', { code: pair.code }, null, { 'X-MTR-Installer': '1' })).json();
   const headers = { 'Content-Type': 'application/octet-stream', Authorization: `Bearer ${claimed.config.token}` };
   await request('/agent', frame(), null, headers);

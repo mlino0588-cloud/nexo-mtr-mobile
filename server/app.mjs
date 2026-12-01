@@ -284,8 +284,8 @@ export function createApp({ store, origin = 'http://localhost:8787' }) {
             const username = String(data.username || '').trim();
             const key = normalizeUsername(username);
             const password = data.password;
-            if (username.length < 3 || username.length > 64 || typeof password !== 'string' || password.length < 14 || password.length > 256) {
-              output = fail(400, 'Use um usuário de 3–64 caracteres e senha de pelo menos 14 caracteres');
+            if (username.length < 3 || username.length > 64 || typeof password !== 'string' || password.length < 8 || password.length > 256) {
+              output = fail(400, 'Use um usuário de 3–64 caracteres e senha de pelo menos 8 caracteres');
             } else {
               const id = randomBytes(12).toString('hex');
               const account = {
@@ -333,7 +333,6 @@ export function createApp({ store, origin = 'http://localhost:8787' }) {
                   return { ...ok({ loggedOut: true }), cookie: cookie('', 0, secure) };
                 }
                 if (path === '/api/pair') {
-                  if (!await verify(data.password, user.account)) return fail(403, 'Confirme sua senha');
                   if (now() - user.lastPair < 30) return fail(429, 'Aguarde alguns segundos para gerar outro código');
                   const code = pairingCode();
                   const codeHash = digest(code);

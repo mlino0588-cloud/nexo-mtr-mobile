@@ -4,8 +4,8 @@ PWA leve para controlar o Nexo MTR do Windows pelo celular. O visual fica no cel
 
 ## Fluxo do usuário
 
-1. Cria a conta diretamente no PWA.
-2. Entra e gera um código de conexão válido por 10 minutos.
+1. Cria a conta diretamente no PWA com uma senha de pelo menos 8 caracteres.
+2. O app entra automaticamente e mostra um código aleatório de conexão válido por 10 minutos.
 3. Baixa e executa `Nexo-MTR-Setup.exe` no Windows.
 4. Digita o código no instalador uma única vez.
 5. O serviço passa a iniciar com o Windows e o controle fica disponível no celular.
