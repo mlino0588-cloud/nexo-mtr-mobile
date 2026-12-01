@@ -28,14 +28,13 @@ async function verify(password, account) {
   return equal((await hashPassword(password, account.salt)).hash, account.hash);
 }
 
-function fail(status, message) {
-  return { status, json: { error: message } };
-}
-
+const fail = (status, message) => ({ status, json: { error: message } });
 const ok = json => ({ status: 200, json });
+
 const emptyUser = account => ({
   account,
   session: null,
+  loginAttempts: [],
   agentHash: null,
   relayHash: null,
   seen: 0,
@@ -50,31 +49,43 @@ const emptyUser = account => ({
   pairExpires: 0,
 });
 
-function browserSession(request, state) {
+function parseBrowserToken(request) {
   const raw = (request.headers.cookie || '').split(';')
     .map(value => value.trim())
     .find(value => value.startsWith('mtr_session='))
     ?.slice(12);
   if (!raw) return null;
   const split = raw.indexOf('.');
-  if (split < 1) return null;
-  const id = raw.slice(0, split);
-  const token = raw.slice(split + 1);
-  const user = state.users[id];
-  return user?.session?.expires > now() && equal(digest(token), user.session.hash)
-    ? { id, user }
-    : null;
+  return split < 1 ? null : { id: raw.slice(0, split), token: raw.slice(split + 1) };
 }
 
-function tokenUser(request, state, role) {
+function parseAgentToken(request) {
   const raw = String(request.headers.authorization || '').replace(/^Bearer /, '');
   const split = raw.indexOf('.');
-  if (split < 1) return null;
-  const id = raw.slice(0, split);
-  const token = raw.slice(split + 1);
-  const user = state.users[id];
+  return split < 1 ? null : { id: raw.slice(0, split), token: raw.slice(split + 1) };
+}
+
+function validSession(user, token) {
+  return user?.session?.expires > now() && equal(digest(token), user.session.hash);
+}
+
+function validRole(user, token, role) {
   const hash = role === 'relay' ? user?.relayHash : user?.agentHash;
-  return user && hash && equal(digest(token), hash) ? { id, user } : null;
+  return Boolean(hash && equal(digest(token), hash));
+}
+
+async function browserSession(request, store) {
+  const parsed = parseBrowserToken(request);
+  if (!parsed) return null;
+  const user = await store.readUser(parsed.id);
+  return validSession(user, parsed.token) ? { ...parsed, user } : null;
+}
+
+async function tokenUser(request, store, role) {
+  const parsed = parseAgentToken(request);
+  if (!parsed) return null;
+  const user = await store.readUser(parsed.id);
+  return validRole(user, parsed.token, role) ? { ...parsed, user } : null;
 }
 
 function cookie(value, age, secure) {
@@ -98,6 +109,7 @@ function trimUser(user) {
   user.commands ||= [];
   user.inflight ||= {};
   user.metrics ||= { apps: [] };
+  user.loginAttempts ||= [];
   return user;
 }
 
@@ -122,21 +134,18 @@ export function createApp({ store, origin = 'http://localhost:8787' }) {
       let output;
 
       if (path === '/screen' && request.method === 'POST') {
-        const snapshot = await store.read();
-        const auth = tokenUser(request, snapshot, 'agent');
+        const auth = await tokenUser(request, store, 'agent');
         if (!auth) output = fail(401, 'Não autorizado');
         else if (body.length < 4 || body[0] !== 255 || body[1] !== 216) output = fail(400, 'JPEG inválido');
         else {
-          output = await store.transact(state => {
-            const current = tokenUser(request, state, 'agent');
-            if (!current) return fail(401, 'Token revogado');
-            current.user.screen = { at: now(), data: body.toString('base64') };
+          output = await store.transactUser(auth.id, user => {
+            if (!validRole(user, auth.token, 'agent')) return fail(401, 'Token revogado');
+            user.screen = { at: now(), data: body.toString('base64') };
             return ok({ saved: true });
           });
         }
       } else if (path === '/api/screenshot' && request.method === 'GET') {
-        const state = await store.read();
-        const auth = browserSession(request, state);
+        const auth = await browserSession(request, store);
         const screen = auth?.user.screen;
         output = !auth
           ? fail(401, 'Não autorizado')
@@ -145,8 +154,7 @@ export function createApp({ store, origin = 'http://localhost:8787' }) {
             : { status: 200, binary: Buffer.from(screen.data, 'base64'), jpeg: true };
       } else if ((path === '/agent' || path === '/relay') && request.method === 'POST') {
         const role = path === '/agent' ? 'agent' : 'relay';
-        const snapshot = await store.read();
-        const auth = tokenUser(request, snapshot, role);
+        const auth = await tokenUser(request, store, role);
         if (!auth) output = fail(401, 'Acesso não autorizado');
         else {
           let report;
@@ -156,10 +164,9 @@ export function createApp({ store, origin = 'http://localhost:8787' }) {
             output = fail(400, 'Frame inválido');
           }
           if (report) {
-            output = await store.transact(state => {
-              const current = tokenUser(request, state, role);
-              if (!current) return fail(401, 'Token revogado');
-              const user = trimUser(current.user);
+            output = await store.transactUser(auth.id, user => {
+              if (!validRole(user, auth.token, role)) return fail(401, 'Token revogado');
+              trimUser(user);
               const timestamp = now();
               if (user.screen && timestamp - user.screen.at > 60) delete user.screen;
               if (role === 'agent') {
@@ -212,11 +219,10 @@ export function createApp({ store, origin = 'http://localhost:8787' }) {
           }
         }
       } else if (path === '/api/status' && request.method === 'GET') {
-        const state = await store.read();
-        output = ok({ ready: true, registrationOpen: Object.keys(state.users).length < 500 });
+        const index = await store.readIndex();
+        output = ok({ ready: true, registrationOpen: Object.keys(index.usernames).length < 500 });
       } else if (path === '/api/state' && request.method === 'GET') {
-        const state = await store.read();
-        const auth = browserSession(request, state);
+        const auth = await browserSession(request, store);
         const user = auth?.user;
         output = !auth
           ? fail(401, 'Entre para acessar seu PC')
@@ -237,41 +243,34 @@ export function createApp({ store, origin = 'http://localhost:8787' }) {
           output = fail(400, 'JSON inválido');
         }
         if (data) {
-          output = await store.transact(state => {
-            const timestamp = now();
-            state.claimAttempts = state.claimAttempts.filter(value => value > timestamp - 900);
-            if (state.claimAttempts.length >= 30) return fail(429, 'Muitas tentativas. Aguarde 15 minutos.');
-            state.claimAttempts.push(timestamp);
-            const codeHash = digest(normalizeCode(data.code));
-            let match = null;
-            for (const [id, user] of Object.entries(state.users)) {
-              if (user.pairExpires > timestamp && user.pairCodeHash && equal(codeHash, user.pairCodeHash)) {
-                match = { id, user };
-                break;
-              }
-            }
-            if (!match) return fail(404, 'Código inválido ou expirado');
-            const agent = secret();
-            const relay = secret();
-            match.user.agentHash = digest(agent);
-            match.user.relayHash = digest(relay);
-            match.user.pairCodeHash = null;
-            match.user.pairExpires = 0;
-            match.user.seen = 0;
-            match.user.relaySeen = 0;
-            match.user.commands = [];
-            match.user.inflight = {};
-            return ok({
-              config: {
-                server: origin,
-                token: match.id + '.' + agent,
-                allowShutdown: false,
-                allowScreenshot: false,
-                apps: [],
-              },
-              deviceId: match.user.account.deviceId,
+          const codeHash = digest(normalizeCode(data.code));
+          const pair = await store.claimPair(codeHash, now());
+          if (!pair) output = fail(404, 'Código inválido ou expirado');
+          else {
+            output = await store.transactUser(pair.id, user => {
+              if (user.pairExpires <= now() || !equal(user.pairCodeHash, codeHash)) return fail(404, 'Código inválido ou expirado');
+              const agent = secret();
+              const relay = secret();
+              user.agentHash = digest(agent);
+              user.relayHash = digest(relay);
+              user.pairCodeHash = null;
+              user.pairExpires = 0;
+              user.seen = 0;
+              user.relaySeen = 0;
+              user.commands = [];
+              user.inflight = {};
+              return ok({
+                config: {
+                  server: origin,
+                  token: pair.id + '.' + agent,
+                  allowShutdown: false,
+                  allowScreenshot: false,
+                  apps: [],
+                },
+                deviceId: user.account.deviceId,
+              });
             });
-          });
+          }
         }
       } else if (request.method === 'POST' && path.startsWith('/api/') && validBrowser(request, origin)) {
         let data;
@@ -288,102 +287,89 @@ export function createApp({ store, origin = 'http://localhost:8787' }) {
             if (username.length < 3 || username.length > 64 || typeof password !== 'string' || password.length < 14 || password.length > 256) {
               output = fail(400, 'Use um usuário de 3–64 caracteres e senha de pelo menos 14 caracteres');
             } else {
-              const passwordData = await hashPassword(password);
-              output = await store.transact(state => {
-                const timestamp = now();
-                state.registrations = state.registrations.filter(value => value > timestamp - 3600);
-                if (state.registrations.length >= 20) return fail(429, 'Muitos cadastros. Tente novamente mais tarde.');
-                if (Object.keys(state.users).length >= 500) return fail(503, 'Limite de contas atingido.');
-                if (state.usernames[key]) return fail(409, 'Este usuário já existe.');
-                const id = randomBytes(12).toString('hex');
-                state.users[id] = emptyUser({
-                  username,
-                  ...passwordData,
-                  deviceId: secret().slice(0, 12),
-                });
-                state.usernames[key] = id;
-                state.registrations.push(timestamp);
-                return ok({ created: true });
-              });
+              const id = randomBytes(12).toString('hex');
+              const account = {
+                username,
+                ...await hashPassword(password),
+                deviceId: secret().slice(0, 12),
+              };
+              const created = await store.createUser(key, id, emptyUser(account), now());
+              output = created.status === 200 ? ok({ created: true }) : fail(created.status, created.error);
             }
           } else if (path === '/api/login') {
             const key = normalizeUsername(data.username);
-            const reserved = await store.transact(state => {
-              const timestamp = now();
-              const attempts = (state.loginAttempts[key] || []).filter(value => value > timestamp - 900);
-              if (attempts.length >= 5) {
-                state.loginAttempts[key] = attempts;
-                return false;
-              }
-              attempts.push(timestamp);
-              state.loginAttempts[key] = attempts;
-              return true;
-            });
-            if (!reserved) output = fail(429, 'Muitas tentativas. Aguarde 15 minutos');
-            else {
-              const state = await store.read();
-              const id = state.usernames[key];
-              const user = state.users[id];
-              const valid = user && await verify(data.password, user.account);
-              if (!valid) output = fail(401, 'Usuário ou senha incorretos');
-              else {
-                const token = secret();
-                output = await store.transact(current => {
-                  const account = current.users[id];
-                  if (!account) return fail(401, 'Conta indisponível');
-                  account.session = { hash: digest(token), expires: now() + 7 * 86400 };
-                  current.loginAttempts[key] = [];
-                  return {
-                    ...ok({ loggedIn: true }),
-                    cookie: cookie(id + '.' + token, 7 * 86400, secure),
-                  };
-                });
-              }
+            const index = await store.readIndex();
+            const id = index.usernames[key];
+            const user = id ? await store.readUser(id) : null;
+            const attempts = (user?.loginAttempts || []).filter(value => value > now() - 900);
+            if (attempts.length >= 5) output = fail(429, 'Muitas tentativas. Aguarde 15 minutos');
+            else if (!user || !await verify(data.password, user.account)) {
+              if (user) await store.transactUser(id, current => {
+                current.loginAttempts = (current.loginAttempts || []).filter(value => value > now() - 900);
+                current.loginAttempts.push(now());
+                return null;
+              });
+              output = fail(401, 'Usuário ou senha incorretos');
+            } else {
+              const token = secret();
+              output = await store.transactUser(id, current => {
+                current.session = { hash: digest(token), expires: now() + 7 * 86400 };
+                current.loginAttempts = [];
+                return {
+                  ...ok({ loggedIn: true }),
+                  cookie: cookie(id + '.' + token, 7 * 86400, secure),
+                };
+              });
             }
           } else {
-            output = await store.transact(async state => {
-              const auth = browserSession(request, state);
-              if (!auth) return fail(401, 'Sessão expirada');
-              const user = trimUser(auth.user);
-              if (path === '/api/logout') {
-                user.session = null;
-                return { ...ok({ loggedOut: true }), cookie: cookie('', 0, secure) };
-              }
-              if (path === '/api/pair') {
-                if (!await verify(data.password, user.account)) return fail(403, 'Confirme sua senha');
-                if (now() - user.lastPair < 30) return fail(429, 'Aguarde alguns segundos para gerar outro código');
-                const code = pairingCode();
-                user.pairCodeHash = digest(code);
-                user.pairExpires = now() + 600;
-                user.lastPair = now();
-                return ok({ code, expiresIn: 600 });
-              }
-              if (path === '/api/command') {
-                if (!['wake', 'shutdown', 'cancel_shutdown', 'refresh', 'screenshot', 'open', 'close'].includes(data.action)) {
-                  return fail(400, 'Ação desconhecida');
+            const auth = await browserSession(request, store);
+            if (!auth) output = fail(401, 'Sessão expirada');
+            else {
+              output = await store.transactUser(auth.id, async user => {
+                if (!validSession(user, auth.token)) return fail(401, 'Sessão expirada');
+                trimUser(user);
+                if (path === '/api/logout') {
+                  user.session = null;
+                  return { ...ok({ loggedOut: true }), cookie: cookie('', 0, secure) };
                 }
-                if (['open', 'close'].includes(data.action)
-                  && !(user.metrics.apps || []).some(app => app.id === data.app)) {
-                  return fail(400, 'App não configurado no PC');
+                if (path === '/api/pair') {
+                  if (!await verify(data.password, user.account)) return fail(403, 'Confirme sua senha');
+                  if (now() - user.lastPair < 30) return fail(429, 'Aguarde alguns segundos para gerar outro código');
+                  const code = pairingCode();
+                  const codeHash = digest(code);
+                  user.pairCodeHash = codeHash;
+                  user.pairExpires = now() + 600;
+                  user.lastPair = now();
+                  await store.savePair(codeHash, { id: auth.id, expires: user.pairExpires });
+                  return ok({ code, expiresIn: 600 });
                 }
-                if (now() - (data.action === 'wake' ? user.relaySeen : user.seen) > 90) {
-                  return fail(409, data.action === 'wake'
-                    ? 'Relay offline. Configure WoL na rede do PC.'
-                    : 'PC sem contato recente');
+                if (path === '/api/command') {
+                  if (!['wake', 'shutdown', 'cancel_shutdown', 'refresh', 'screenshot', 'open', 'close'].includes(data.action)) {
+                    return fail(400, 'Ação desconhecida');
+                  }
+                  if (['open', 'close'].includes(data.action)
+                    && !(user.metrics.apps || []).some(app => app.id === data.app)) {
+                    return fail(400, 'App não configurado no PC');
+                  }
+                  if (now() - (data.action === 'wake' ? user.relaySeen : user.seen) > 90) {
+                    return fail(409, data.action === 'wake'
+                      ? 'Relay offline. Configure WoL na rede do PC.'
+                      : 'PC sem contato recente');
+                  }
+                  user.commands = user.commands.filter(command => command.expires > now());
+                  if (user.commands.length >= 4) return fail(429, 'Aguarde os comandos pendentes');
+                  const command = {
+                    id: secret().slice(0, 32),
+                    action: data.action,
+                    app: data.app || '',
+                    expires: now() + 60,
+                  };
+                  user.commands.push(command);
+                  return { status: 202, json: command };
                 }
-                user.commands = user.commands.filter(command => command.expires > now());
-                if (user.commands.length >= 4) return fail(429, 'Aguarde os comandos pendentes');
-                const command = {
-                  id: secret().slice(0, 32),
-                  action: data.action,
-                  app: data.app || '',
-                  expires: now() + 60,
-                };
-                user.commands.push(command);
-                return { status: 202, json: command };
-              }
-              return fail(404, 'Não encontrado');
-            });
+                return fail(404, 'Não encontrado');
+              });
+            }
           }
         }
       } else {

@@ -156,10 +156,14 @@ test('expired commands never reach agent and offline PCs reject commands', async
   assert.deepEqual(JSON.parse(Buffer.from(await response.arrayBuffer()).subarray(9)), {});
 });
 
-test('concurrent state mutations preserve all users', async () => {
+test('concurrent per-user mutations stay isolated', async () => {
   const store = new MemoryStore();
-  await Promise.all(Array.from({ length: 40 }, (_, index) => store.transact(state => {
-    state.users[index] = { index };
-  })));
-  assert.equal(Object.keys(store.state.users).length, 40);
+  store.state.users.alpha = { events: [] };
+  store.state.users.bravo = { events: [] };
+  await Promise.all(Array.from({ length: 40 }, (_, index) => {
+    const id = index % 2 ? 'alpha' : 'bravo';
+    return store.transactUser(id, user => user.events.push(index));
+  }));
+  assert.equal(store.state.users.alpha.events.length, 20);
+  assert.equal(store.state.users.bravo.events.length, 20);
 });

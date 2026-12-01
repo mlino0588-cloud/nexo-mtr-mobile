@@ -1,115 +1,236 @@
-import { get, put, BlobNotFoundError, BlobPreconditionFailedError } from '@vercel/blob';
+import { get, put, del, BlobNotFoundError, BlobPreconditionFailedError } from '@vercel/blob';
 import { readFile, writeFile, mkdir, rename } from 'node:fs/promises';
 
-export const fresh = () => ({
-  version: 2,
-  users: {},
-  usernames: {},
-  loginAttempts: {},
-  registrations: [],
-  claimAttempts: [],
+const emptyIndex = () => ({ version: 3, usernames: {}, registrations: [] });
+const normalizeIndex = value => ({
+  version: 3,
+  usernames: value?.usernames && typeof value.usernames === 'object' ? value.usernames : {},
+  registrations: Array.isArray(value?.registrations) ? value.registrations : [],
 });
 
-function normalized(value) {
-  const state = value && typeof value === 'object' ? value : fresh();
-  state.version = 2;
-  state.users ||= {};
-  state.usernames ||= {};
-  state.loginAttempts ||= {};
-  if (!Array.isArray(state.registrations)) state.registrations = [];
-  if (!Array.isArray(state.claimAttempts)) state.claimAttempts = [];
-  return state;
+async function blobLoad(path, fallback) {
+  try {
+    const response = await get(path, { access: 'private', useCache: false });
+    if (!response) return { value: structuredClone(fallback), etag: null };
+    return {
+      value: JSON.parse(await new Response(response.stream).text()),
+      etag: response.blob.etag,
+    };
+  } catch (error) {
+    if (error instanceof BlobNotFoundError) return { value: structuredClone(fallback), etag: null };
+    throw error;
+  }
+}
+
+async function blobTransaction(path, fallback, operation, create = true) {
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const { value, etag } = await blobLoad(path, fallback);
+    if (!etag && !create) throw new Error('Registro não encontrado');
+    const result = await operation(value);
+    try {
+      await put(path, JSON.stringify(value), {
+        access: 'private',
+        addRandomSuffix: false,
+        allowOverwrite: Boolean(etag),
+        ...(etag ? { ifMatch: etag } : {}),
+        contentType: 'application/json',
+        cacheControlMaxAge: 60,
+      });
+      return result;
+    } catch (error) {
+      const concurrent = error instanceof BlobPreconditionFailedError
+        || (!etag && /already exists/i.test(error.message));
+      if (!concurrent) throw error;
+      await new Promise(resolve => setTimeout(resolve, 20 + Math.floor(Math.random() * 80)));
+    }
+  }
+  throw new Error('Atualização concorrente excedeu o limite');
 }
 
 export class BlobStore {
-  async load() {
-    try {
-      const response = await get('mtr/state.json', { access: 'private', useCache: false });
-      if (!response) return { state: fresh(), etag: null };
-      return {
-        state: normalized(JSON.parse(await new Response(response.stream).text())),
-        etag: response.blob.etag,
-      };
-    } catch (error) {
-      if (error instanceof BlobNotFoundError) return { state: fresh(), etag: null };
-      throw error;
-    }
+  indexPath = 'mtr-v3/index.json';
+
+  userPath(id) {
+    if (!/^[a-f0-9]{24}$/.test(id)) throw new Error('Identificador inválido');
+    return `mtr-v3/users/${id}.json`;
   }
 
-  async read() {
-    return (await this.load()).state;
+  pairPath(hash) {
+    if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error('Código inválido');
+    return `mtr-v3/pairs/${hash}.json`;
   }
 
-  async transact(operation) {
-    for (let attempt = 0; attempt < 8; attempt += 1) {
-      const { state, etag } = await this.load();
-      const result = await operation(state);
-      try {
-        await put('mtr/state.json', JSON.stringify(state), {
-          access: 'private',
-          addRandomSuffix: false,
-          allowOverwrite: Boolean(etag),
-          ...(etag ? { ifMatch: etag } : {}),
-          contentType: 'application/json',
-        });
-        return result;
-      } catch (error) {
-        const concurrent = error instanceof BlobPreconditionFailedError
-          || (!etag && /already exists/i.test(error.message));
-        if (!concurrent) throw error;
-      }
-    }
-    throw new Error('Concurrent update, retry');
-  }
-}
-
-export class LocalStore {
-  constructor(path = 'data/state.json') {
-    this.path = path;
-    this.chain = Promise.resolve();
+  async readIndex() {
+    const loaded = await blobLoad(this.indexPath, emptyIndex());
+    return normalizeIndex(loaded.value);
   }
 
-  async read() {
-    try {
-      return normalized(JSON.parse(await readFile(this.path, 'utf8')));
-    } catch (error) {
-      if (error.code === 'ENOENT') return fresh();
-      throw error;
-    }
-  }
-
-  async transact(operation) {
-    const work = this.chain.then(async () => {
-      const state = await this.read();
-      const result = await operation(state);
-      await mkdir('data', { recursive: true, mode: 0o700 });
-      await writeFile(this.path + '.tmp', JSON.stringify(state), { mode: 0o600 });
-      await rename(this.path + '.tmp', this.path);
-      return result;
+  async transactIndex(operation) {
+    return blobTransaction(this.indexPath, emptyIndex(), async index => {
+      const normalized = normalizeIndex(index);
+      Object.assign(index, normalized);
+      return operation(index);
     });
-    this.chain = work.catch(() => {});
-    return work;
+  }
+
+  async readUser(id) {
+    const loaded = await blobLoad(this.userPath(id), null);
+    return loaded.etag ? loaded.value : null;
+  }
+
+  async transactUser(id, operation) {
+    return blobTransaction(this.userPath(id), null, operation, false);
+  }
+
+  async createUser(key, id, user, timestamp) {
+    await put(this.userPath(id), JSON.stringify(user), {
+      access: 'private',
+      addRandomSuffix: false,
+      allowOverwrite: false,
+      contentType: 'application/json',
+      cacheControlMaxAge: 60,
+    });
+    try {
+      const result = await this.transactIndex(index => {
+        index.registrations = index.registrations.filter(value => value > timestamp - 3600);
+        if (index.registrations.length >= 20) return { status: 429, error: 'Muitos cadastros. Tente novamente mais tarde.' };
+        if (Object.keys(index.usernames).length >= 500) return { status: 503, error: 'Limite de contas atingido.' };
+        if (index.usernames[key]) return { status: 409, error: 'Este usuário já existe.' };
+        index.usernames[key] = id;
+        index.registrations.push(timestamp);
+        return { status: 200 };
+      });
+      if (result.status !== 200) await del(this.userPath(id));
+      return result;
+    } catch (error) {
+      await del(this.userPath(id)).catch(() => {});
+      throw error;
+    }
+  }
+
+  async savePair(hash, record) {
+    await put(this.pairPath(hash), JSON.stringify(record), {
+      access: 'private',
+      addRandomSuffix: false,
+      allowOverwrite: false,
+      contentType: 'application/json',
+      cacheControlMaxAge: 60,
+      ttlDays: 1,
+    });
+  }
+
+  async claimPair(hash, timestamp) {
+    const path = this.pairPath(hash);
+    const loaded = await blobLoad(path, null);
+    if (!loaded.etag || !loaded.value || loaded.value.expires <= timestamp) {
+      if (loaded.etag) await del(path, { ifMatch: loaded.etag }).catch(() => {});
+      return null;
+    }
+    try {
+      await del(path, { ifMatch: loaded.etag });
+      return loaded.value;
+    } catch (error) {
+      if (error instanceof BlobPreconditionFailedError || error instanceof BlobNotFoundError) return null;
+      throw error;
+    }
   }
 }
 
 export class MemoryStore {
   constructor() {
-    this.state = fresh();
-    this.chain = Promise.resolve();
+    this.state = { ...emptyIndex(), users: {}, pairs: {} };
+    this.chains = new Map();
   }
 
-  async read() {
-    return structuredClone(this.state);
-  }
-
-  async transact(operation) {
-    const work = this.chain.then(async () => {
-      const state = structuredClone(this.state);
-      const result = await operation(state);
-      this.state = state;
-      return result;
-    });
-    this.chain = work.catch(() => {});
+  queue(key, operation) {
+    const previous = this.chains.get(key) || Promise.resolve();
+    const work = previous.then(operation);
+    this.chains.set(key, work.catch(() => {}));
     return work;
+  }
+
+  async readIndex() {
+    return structuredClone({ version: 3, usernames: this.state.usernames, registrations: this.state.registrations });
+  }
+
+  async transactIndex(operation) {
+    return this.queue('index', async () => operation(this.state));
+  }
+
+  async readUser(id) {
+    return this.state.users[id] ? structuredClone(this.state.users[id]) : null;
+  }
+
+  async transactUser(id, operation) {
+    return this.queue(`user:${id}`, async () => {
+      if (!this.state.users[id]) throw new Error('Registro não encontrado');
+      return operation(this.state.users[id]);
+    });
+  }
+
+  async createUser(key, id, user, timestamp) {
+    return this.queue('index', async () => {
+      this.state.registrations = this.state.registrations.filter(value => value > timestamp - 3600);
+      if (this.state.registrations.length >= 20) return { status: 429, error: 'Muitos cadastros. Tente novamente mais tarde.' };
+      if (Object.keys(this.state.usernames).length >= 500) return { status: 503, error: 'Limite de contas atingido.' };
+      if (this.state.usernames[key]) return { status: 409, error: 'Este usuário já existe.' };
+      this.state.users[id] = structuredClone(user);
+      this.state.usernames[key] = id;
+      this.state.registrations.push(timestamp);
+      return { status: 200 };
+    });
+  }
+
+  async savePair(hash, record) {
+    if (this.state.pairs[hash]) throw new Error('Código duplicado');
+    this.state.pairs[hash] = structuredClone(record);
+  }
+
+  async claimPair(hash, timestamp) {
+    const record = this.state.pairs[hash];
+    delete this.state.pairs[hash];
+    return record?.expires > timestamp ? structuredClone(record) : null;
+  }
+}
+
+export class LocalStore extends MemoryStore {
+  constructor(path = 'data/state-v3.json') {
+    super();
+    this.path = path;
+    this.loaded = false;
+  }
+
+  async ensureLoaded() {
+    if (this.loaded) return;
+    try {
+      const value = JSON.parse(await readFile(this.path, 'utf8'));
+      this.state = { ...emptyIndex(), users: {}, pairs: {}, ...value };
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    this.loaded = true;
+  }
+
+  async persist() {
+    await mkdir('data', { recursive: true, mode: 0o700 });
+    await writeFile(this.path + '.tmp', JSON.stringify(this.state), { mode: 0o600 });
+    await rename(this.path + '.tmp', this.path);
+  }
+
+  async queue(key, operation) {
+    await this.ensureLoaded();
+    const result = await super.queue(key, operation);
+    await this.persist();
+    return result;
+  }
+
+  async readIndex() {
+    await this.ensureLoaded();
+    return super.readIndex();
+  }
+
+  async readUser(id) {
+    await this.ensureLoaded();
+    return super.readUser(id);
   }
 }
