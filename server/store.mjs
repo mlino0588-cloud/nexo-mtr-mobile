@@ -79,7 +79,47 @@ export class BlobStore {
   }
 
   async transactUser(id, operation) {
-    return blobTransaction(this.userPath(id), null, operation, false);
+    const userPath = this.userPath(id);
+    const lockPath = `mtr-v3/locks/${id}.json`;
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      let lock;
+      try {
+        lock = await put(lockPath, JSON.stringify({ expires: Date.now() + 30000 }), {
+          access: 'private',
+          addRandomSuffix: false,
+          allowOverwrite: false,
+          contentType: 'application/json',
+          cacheControlMaxAge: 60,
+          ttlDays: 1,
+        });
+      } catch (error) {
+        const busy = error instanceof BlobPreconditionFailedError || /already exists/i.test(error.message);
+        if (!busy) throw error;
+        const current = await blobLoad(lockPath, null);
+        if (current.etag && current.value?.expires < Date.now()) {
+          await del(lockPath, { ifMatch: current.etag }).catch(() => {});
+        }
+        await new Promise(resolve => setTimeout(resolve, 60 + Math.floor(Math.random() * 140)));
+        continue;
+      }
+
+      try {
+        const loaded = await blobLoad(userPath, null);
+        if (!loaded.etag || !loaded.value) throw new Error('Registro não encontrado');
+        const result = await operation(loaded.value);
+        await put(userPath, JSON.stringify(loaded.value), {
+          access: 'private',
+          addRandomSuffix: false,
+          allowOverwrite: true,
+          contentType: 'application/json',
+          cacheControlMaxAge: 60,
+        });
+        return result;
+      } finally {
+        await del(lockPath, { ifMatch: lock.etag }).catch(() => {});
+      }
+    }
+    throw new Error('Conta ocupada por tempo demais');
   }
 
   async createUser(key, id, user, timestamp) {
