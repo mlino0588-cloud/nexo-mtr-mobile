@@ -53,8 +53,14 @@ async function fixture(t) {
 }
 
 test('binary telemetry rejects truncation, trailing bytes and wrong version', () => {
-  const valid = frame();
-  assert.equal(decodeReport(valid).metrics.cpu, 12);
+  const valid = frame({ cpuTemp: 61, gpuTemp: 67, cpuPower: null, gpuPower: 92.5, vramTotal: 8 * 1024 ** 3 });
+  const decoded = decodeReport(valid).metrics;
+  assert.equal(decoded.cpu, 12);
+  assert.equal(decoded.cpuTemp, 61);
+  assert.equal(decoded.gpuTemp, 67);
+  assert.equal(decoded.cpuPower, null);
+  assert.equal(decoded.gpuPower, 92.5);
+  assert.equal(decoded.vramTotal, 8 * 1024 ** 3);
   const wrongVersion = Buffer.from(valid);
   wrongVersion[3] = 2;
   for (const invalid of [valid.subarray(0, 60), Buffer.concat([valid, Buffer.from([0])]), wrongVersion]) {
