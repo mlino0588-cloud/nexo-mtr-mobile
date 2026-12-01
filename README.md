@@ -1,55 +1,55 @@
 # Nexo MTR — Mobile
 
-PWA em preto, branco e vidro transparente para controlar o agente Windows Nexo MTR pelo celular.
+PWA leve para controlar o Nexo MTR do Windows pelo celular. O visual fica no celular; o PC executa somente um agente Go em segundo plano, sem IA e sem interface pesada.
 
-## O que já funciona
+## Fluxo do usuário
+
+1. Cria a conta diretamente no PWA.
+2. Entra e gera um código de conexão válido por 10 minutos.
+3. Baixa e executa `Nexo-MTR-Setup.exe` no Windows.
+4. Digita o código no instalador uma única vez.
+5. O serviço passa a iniciar com o Windows e o controle fica disponível no celular.
+
+Cada conta possui sessão, dispositivo, chaves, telemetria, comandos e histórico próprios. A demonstração usa dados fictícios e não controla nenhum computador.
+
+O celular e o PC só precisam de internet; eles podem estar em redes diferentes. Apenas o Wake-on-LAN de um PC completamente desligado depende de um relay ligado na mesma rede local do computador.
+
+## Recursos
 
 - instalação na tela inicial do iPhone e Android;
-- login exclusivo com senha derivada por scrypt;
-- uma única sessão ativa, logout e bloqueio de tentativas repetidas;
-- painel de CPU, RAM, GPU, VRAM, uptime, apps e histórico;
-- botões para ligar, desligar, cancelar, atualizar, abrir e fechar apps;
-- cor, tamanho e formato de cada botão salvos no dispositivo;
-- print pontual opcional com expiração de 60 segundos;
-- modo de demonstração claramente identificado;
-- geração do arquivo privado de pareamento do PC.
+- contas separadas com senha derivada por scrypt;
+- sessão única, logout e bloqueio de tentativas repetidas;
+- pareamento de uso único por código curto;
+- CPU, RAM, GPU, VRAM, uptime, aplicativos e histórico;
+- ligar por Wake-on-LAN, desligar, cancelar, atualizar, abrir e fechar apps;
+- personalização local dos botões;
+- captura pontual opcional, eliminada do servidor após 60 segundos.
 
-Nenhum token, senha, MAC ou segredo deve ser commitado. O estado privado é armazenado em um Vercel Blob privado e acessado apenas pelas Functions.
+Nenhum token, senha, MAC ou segredo deve ser commitado. O estado privado fica em um Vercel Blob privado e só é acessado pelas Functions.
 
 ## Executar localmente
 
 ```bash
 npm ci
-MTR_SETUP_KEY="uma-chave-aleatoria-com-32-ou-mais-caracteres" npm start
+npm start
 ```
 
-Abra `http://localhost:8787`. O servidor local grava dados de teste em `data/`, que está no `.gitignore`.
+Abra `http://localhost:8787`. O servidor local grava o estado em `data/`, ignorado pelo Git.
 
 ## Publicar na Vercel
 
-1. Crie um projeto ligado a este repositório.
-2. Conecte um Vercel Blob privado ao projeto.
-3. Cadastre as variáveis abaixo em Production e Preview.
-4. Faça o primeiro deploy.
-5. Em “Configurar meu primeiro acesso”, use o valor de `MTR_SETUP_KEY` uma única vez.
+1. Ligue o projeto ao repositório.
+2. Conecte um Vercel Blob privado.
+3. Opcionalmente defina `MTR_ORIGIN` com a URL pública exata, sem barra final.
+4. Faça o deploy.
 
-Variáveis:
+O Vercel cria `BLOB_READ_WRITE_TOKEN` ao conectar o Blob. Sem essa variável, a demonstração continua abrindo, mas contas e controle real ficam indisponíveis.
 
-```text
-MTR_ORIGIN=https://URL-EXATA-DO-PROJETO
-MTR_SETUP_KEY=uma-chave-aleatoria-com-32-ou-mais-caracteres
-BLOB_READ_WRITE_TOKEN=criado-automaticamente-ao-conectar-o-blob
-```
-
-O PWA precisa de HTTPS para instalação e uso externo. A URL configurada em `MTR_ORIGIN` deve ser exatamente a origem pública, sem barra final.
-
-## Testes
+## Verificação
 
 ```bash
 npm test
 npm run build
 ```
 
-Os testes cobrem autenticação, revogação de sessão, limite de tentativas, pareamento, separação dos tokens, lista de apps, expiração, confirmação e prevenção de repetição de comandos.
-
-Antes do uso diário, valide o agente no Windows, o consumo de RAM, o comportamento dos drivers de GPU e o Wake-on-LAN da sua placa.
+Antes do uso diário, valide o instalador no Windows, o consumo de RAM, os drivers de GPU e o Wake-on-LAN da placa de rede.

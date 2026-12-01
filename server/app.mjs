@@ -1,28 +1,407 @@
-import{randomBytes,createHash,timingSafeEqual,scrypt as _scrypt}from'node:crypto';import{promisify}from'node:util';import{decodeReport,encodeCommand,MAX}from'./wire.mjs';
-const scrypt=promisify(_scrypt),now=()=>Math.floor(Date.now()/1000),secret=()=>randomBytes(32).toString('hex');
-export const digest=s=>createHash('sha256').update(String(s)).digest('hex');
-const equal=(a,b)=>typeof a==='string'&&typeof b==='string'&&a.length===b.length&&timingSafeEqual(Buffer.from(a),Buffer.from(b));
-export async function hashPassword(password,salt=randomBytes(16).toString('hex')){return{salt,hash:(await scrypt(password,salt,64,{N:32768,r:8,p:1,maxmem:64*1024*1024})).toString('hex')}}
-async function verify(password,a){if(!a||typeof password!=='string'||password.length>256)return false;return equal((await hashPassword(password,a.salt)).hash,a.hash)}
-function fail(status,message){return{status,json:{error:message}}}const ok=json=>({status:200,json});
-function session(req,s){const v=(req.headers.cookie||'').split(';').map(x=>x.trim()).find(x=>x.startsWith('mtr_session='))?.slice(12);return !!(v&&s.session&&s.session.expires>now()&&equal(digest(v),s.session.hash))}
-function cookie(value,age,secure){return`mtr_session=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${age}${secure?'; Secure':''}`}
-function validBrowser(req,origin){return req.headers['x-mtr-request']==='1'&&(!req.headers.origin||req.headers.origin===origin)&&String(req.headers['content-type']||'').startsWith('application/json')}
-export function createApp({store,setupKey='',origin='http://localhost:8787'}){return async function(req,res){res.setHeader('Cache-Control','no-store');res.setHeader('X-Content-Type-Options','nosniff');const path=new URL(req.url,origin).pathname,secure=origin.startsWith('https:');try{let b=Buffer.alloc(0);for await(const part of req){b=Buffer.concat([b,Buffer.from(part)]);if(b.length>(path==='/screen'?1024*1024:MAX+9)){res.writeHead(413);res.end();return}}let out;
-if(path==='/screen'&&req.method==='POST'){const token=String(req.headers.authorization||'').replace(/^Bearer /,'');out=await store.transact(s=>{if(!s.agentHash||!equal(digest(token),s.agentHash))return fail(401,'Não autorizado');if(b.length<4||b[0]!==255||b[1]!==216)return fail(400,'JPEG inválido');s.screen={at:now(),data:b.toString('base64')};return ok({saved:true})})
-}else if(path==='/api/screenshot'&&req.method==='GET'){const s=await store.read();out=!session(req,s)?fail(401,'Não autorizado'):!s.screen||now()-s.screen.at>60?fail(404,'Captura indisponível ou expirada'):{status:200,binary:Buffer.from(s.screen.data,'base64'),jpeg:true}
-}else if((path==='/agent'||path==='/relay')&&req.method==='POST'){
- const role=path==='/agent'?'agent':'relay';const token=String(req.headers.authorization||'').replace(/^Bearer /,'');const snapshot=await store.read();if(!snapshot[role+'Hash']||!equal(digest(token),snapshot[role+'Hash']))out=fail(401,'Acesso não autorizado');else{let report;try{report=decodeReport(b)}catch{out=fail(400,'Frame inválido')};if(report)out=await store.transact(s=>{if(!equal(digest(token),s[role+'Hash']))return fail(401,'Token revogado');const t=now();if(s.screen&&t-s.screen.at>60)delete s.screen;if(role==='agent'){if(s.seen&&t-s.seen>90)s.events.push({id:secret(),at:t,kind:'connection_gap',detail:`Último contato ${s.seen}; duração e causa exatas desconhecidas`});s.seen=t;s.metrics=report.metrics;const known=new Set(s.events.map(e=>e.id));for(const e of report.events){if(!known.has(e.id)){s.events.push(e);known.add(e.id)}}}else{s.relaySeen=t}const r=report.result;if(r&&s.inflight[r.id]?.role===role){s.results.push({...r,at:t});delete s.inflight[r.id]}s.commands=s.commands.filter(c=>c.expires>t);for(const[id,c]of Object.entries(s.inflight)){if(c.expires+90<t){s.results.push({id,ok:false,at:t,detail:'Sem confirmação; o comando pode ter sido executado. Não repetir automaticamente.'});delete s.inflight[id]}}const index=s.commands.findIndex(c=>(c.action==='wake'?'relay':'agent')===role);let cmd={};if(index>=0){cmd=s.commands.splice(index,1)[0];s.inflight[cmd.id]={role,expires:cmd.expires}}s.events=s.events.slice(-300);s.results=s.results.slice(-50);return{status:200,binary:encodeCommand(cmd)}})}
-}else if(path==='/api/status'&&req.method==='GET'){const s=await store.read();out=ok({configured:!!s.account,setupEnabled:setupKey.length>=32})}
-else if(path==='/api/state'&&req.method==='GET'){const s=await store.read();out=session(req,s)?ok({metrics:s.metrics,seen:s.seen,relaySeen:s.relaySeen,events:s.events,results:s.results,username:s.account.username,deviceId:s.account.deviceId}):fail(401,'Entre para acessar seu PC')}
-else if(req.method==='POST'&&path.startsWith('/api/')&&validBrowser(req,origin)){
- let data;try{data=JSON.parse(b)}catch{out=fail(400,'JSON inválido')};if(data){if(path==='/api/setup'){
- if(setupKey.length<32||!equal(digest(data.setupKey||''),digest(setupKey)))out=fail(403,'Código de configuração inválido');else if(typeof data.username!=='string'||data.username.length<3||data.username.length>64||typeof data.password!=='string'||data.password.length<14||data.password.length>256)out=fail(400,'Use um usuário de 3–64 caracteres e senha de pelo menos 14 caracteres');else{const pass=await hashPassword(data.password);out=await store.transact(s=>{if(s.account)return fail(409,'Conta já configurada');s.account={username:data.username,...pass,deviceId:secret().slice(0,12)};return ok({created:true})})}
- }else if(path==='/api/login'){
- const reservation=await store.transact(s=>{s.attempts=s.attempts.filter(t=>t>now()-900);if(s.attempts.length>=5)return false;s.attempts.push(now());return true});if(!reservation)out=fail(429,'Muitas tentativas. Aguarde 15 minutos');else{const s=await store.read(),valid=data.username===s.account?.username&&await verify(data.password,s.account);if(!valid)out=fail(401,'Usuário ou senha incorretos');else{const token=secret();out=await store.transact(st=>{st.session={hash:digest(token),expires:now()+7*86400};st.attempts=[];return{...ok({loggedIn:true}),cookie:cookie(token,7*86400,secure)}})}}
- }else{out=await store.transact(async s=>{if(!session(req,s))return fail(401,'Sessão expirada');if(path==='/api/logout'){s.session=null;return{...ok({loggedOut:true}),cookie:cookie('',0,secure)}}
- if(path==='/api/pair'){if(!await verify(data.password,s.account))return fail(403,'Confirme sua senha');if(now()-s.lastPair<60)return fail(429,'Aguarde um minuto para renovar');const agent=secret(),relay=secret();s.agentHash=digest(agent);s.relayHash=digest(relay);s.seen=0;s.relaySeen=0;s.commands=[];s.inflight={};s.lastPair=now();return ok({config:{server:origin,token:agent,allowShutdown:false,apps:[]},relayToken:relay,deviceId:s.account.deviceId})}
- if(path==='/api/command'){if(!['wake','shutdown','cancel_shutdown','refresh','screenshot','open','close'].includes(data.action))return fail(400,'Ação desconhecida');if(['open','close'].includes(data.action)&&!s.metrics.apps.some(a=>a.id===data.app))return fail(400,'App não configurado no PC');if(now()-(data.action==='wake'?s.relaySeen:s.seen)>90)return fail(409,data.action==='wake'?'Relay offline. Configure WoL na rede do PC.':'PC sem contato recente');s.commands=s.commands.filter(c=>c.expires>now());if(s.commands.length>=4)return fail(429,'Aguarde os comandos pendentes');const c={id:secret().slice(0,32),action:data.action,app:data.app||'',expires:now()+60};s.commands.push(c);return{status:202,json:c}}return fail(404,'Não encontrado')})}
- }}else out=fail(404,'Não encontrado');
- if(out.cookie)res.setHeader('Set-Cookie',out.cookie);res.setHeader('Content-Type',out.jpeg?'image/jpeg':out.binary?'application/octet-stream':'application/json');res.writeHead(out.status);res.end(out.binary||JSON.stringify(out.json))
-}catch(e){console.error('MTR request failed:',e.name);res.writeHead(503,{'Content-Type':'application/json'});res.end(JSON.stringify({error:'Serviço indisponível. Verifique a configuração do servidor.'}))}}}
+import { randomBytes, createHash, timingSafeEqual, scrypt as scryptCallback } from 'node:crypto';
+import { promisify } from 'node:util';
+import { decodeReport, encodeCommand, MAX } from './wire.mjs';
+
+const scrypt = promisify(scryptCallback);
+const now = () => Math.floor(Date.now() / 1000);
+const secret = () => randomBytes(32).toString('hex');
+const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const pairingCode = () => Array.from(randomBytes(10), byte => alphabet[byte % alphabet.length]).join('');
+const normalizeUsername = value => String(value || '').trim().toLocaleLowerCase('pt-BR');
+const normalizeCode = value => String(value || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+export const digest = value => createHash('sha256').update(String(value)).digest('hex');
+const equal = (left, right) => typeof left === 'string'
+  && typeof right === 'string'
+  && left.length === right.length
+  && timingSafeEqual(Buffer.from(left), Buffer.from(right));
+
+export async function hashPassword(password, salt = randomBytes(16).toString('hex')) {
+  return {
+    salt,
+    hash: (await scrypt(password, salt, 64, { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 })).toString('hex'),
+  };
+}
+
+async function verify(password, account) {
+  if (!account || typeof password !== 'string' || password.length > 256) return false;
+  return equal((await hashPassword(password, account.salt)).hash, account.hash);
+}
+
+function fail(status, message) {
+  return { status, json: { error: message } };
+}
+
+const ok = json => ({ status: 200, json });
+const emptyUser = account => ({
+  account,
+  session: null,
+  agentHash: null,
+  relayHash: null,
+  seen: 0,
+  relaySeen: 0,
+  metrics: { apps: [] },
+  events: [],
+  results: [],
+  commands: [],
+  inflight: {},
+  lastPair: 0,
+  pairCodeHash: null,
+  pairExpires: 0,
+});
+
+function browserSession(request, state) {
+  const raw = (request.headers.cookie || '').split(';')
+    .map(value => value.trim())
+    .find(value => value.startsWith('mtr_session='))
+    ?.slice(12);
+  if (!raw) return null;
+  const split = raw.indexOf('.');
+  if (split < 1) return null;
+  const id = raw.slice(0, split);
+  const token = raw.slice(split + 1);
+  const user = state.users[id];
+  return user?.session?.expires > now() && equal(digest(token), user.session.hash)
+    ? { id, user }
+    : null;
+}
+
+function tokenUser(request, state, role) {
+  const raw = String(request.headers.authorization || '').replace(/^Bearer /, '');
+  const split = raw.indexOf('.');
+  if (split < 1) return null;
+  const id = raw.slice(0, split);
+  const token = raw.slice(split + 1);
+  const user = state.users[id];
+  const hash = role === 'relay' ? user?.relayHash : user?.agentHash;
+  return user && hash && equal(digest(token), hash) ? { id, user } : null;
+}
+
+function cookie(value, age, secure) {
+  return `mtr_session=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${age}${secure ? '; Secure' : ''}`;
+}
+
+function validBrowser(request, origin) {
+  return request.headers['x-mtr-request'] === '1'
+    && (!request.headers.origin || request.headers.origin === origin)
+    && String(request.headers['content-type'] || '').startsWith('application/json');
+}
+
+function validInstaller(request) {
+  return request.headers['x-mtr-installer'] === '1'
+    && String(request.headers['content-type'] || '').startsWith('application/json');
+}
+
+function trimUser(user) {
+  user.events = (user.events || []).slice(-300);
+  user.results = (user.results || []).slice(-50);
+  user.commands ||= [];
+  user.inflight ||= {};
+  user.metrics ||= { apps: [] };
+  return user;
+}
+
+export function createApp({ store, origin = 'http://localhost:8787' }) {
+  return async function app(request, response) {
+    response.setHeader('Cache-Control', 'no-store');
+    response.setHeader('X-Content-Type-Options', 'nosniff');
+    const path = new URL(request.url, origin).pathname;
+    const secure = origin.startsWith('https:');
+
+    try {
+      let body = Buffer.alloc(0);
+      for await (const part of request) {
+        body = Buffer.concat([body, Buffer.from(part)]);
+        if (body.length > (path === '/screen' ? 1024 * 1024 : MAX + 8192)) {
+          response.writeHead(413);
+          response.end();
+          return;
+        }
+      }
+
+      let output;
+
+      if (path === '/screen' && request.method === 'POST') {
+        const snapshot = await store.read();
+        const auth = tokenUser(request, snapshot, 'agent');
+        if (!auth) output = fail(401, 'Não autorizado');
+        else if (body.length < 4 || body[0] !== 255 || body[1] !== 216) output = fail(400, 'JPEG inválido');
+        else {
+          output = await store.transact(state => {
+            const current = tokenUser(request, state, 'agent');
+            if (!current) return fail(401, 'Token revogado');
+            current.user.screen = { at: now(), data: body.toString('base64') };
+            return ok({ saved: true });
+          });
+        }
+      } else if (path === '/api/screenshot' && request.method === 'GET') {
+        const state = await store.read();
+        const auth = browserSession(request, state);
+        const screen = auth?.user.screen;
+        output = !auth
+          ? fail(401, 'Não autorizado')
+          : !screen || now() - screen.at > 60
+            ? fail(404, 'Captura indisponível ou expirada')
+            : { status: 200, binary: Buffer.from(screen.data, 'base64'), jpeg: true };
+      } else if ((path === '/agent' || path === '/relay') && request.method === 'POST') {
+        const role = path === '/agent' ? 'agent' : 'relay';
+        const snapshot = await store.read();
+        const auth = tokenUser(request, snapshot, role);
+        if (!auth) output = fail(401, 'Acesso não autorizado');
+        else {
+          let report;
+          try {
+            report = decodeReport(body);
+          } catch {
+            output = fail(400, 'Frame inválido');
+          }
+          if (report) {
+            output = await store.transact(state => {
+              const current = tokenUser(request, state, role);
+              if (!current) return fail(401, 'Token revogado');
+              const user = trimUser(current.user);
+              const timestamp = now();
+              if (user.screen && timestamp - user.screen.at > 60) delete user.screen;
+              if (role === 'agent') {
+                if (user.seen && timestamp - user.seen > 90) {
+                  user.events.push({
+                    id: secret(),
+                    at: timestamp,
+                    kind: 'connection_gap',
+                    detail: `Último contato ${user.seen}; duração e causa exatas desconhecidas`,
+                  });
+                }
+                user.seen = timestamp;
+                user.metrics = report.metrics;
+                const known = new Set(user.events.map(event => event.id));
+                for (const event of report.events || []) {
+                  if (!known.has(event.id)) {
+                    user.events.push(event);
+                    known.add(event.id);
+                  }
+                }
+              } else {
+                user.relaySeen = timestamp;
+              }
+              const result = report.result;
+              if (result && user.inflight[result.id]?.role === role) {
+                user.results.push({ ...result, at: timestamp });
+                delete user.inflight[result.id];
+              }
+              user.commands = user.commands.filter(command => command.expires > timestamp);
+              for (const [id, command] of Object.entries(user.inflight)) {
+                if (command.expires + 90 < timestamp) {
+                  user.results.push({
+                    id,
+                    ok: false,
+                    at: timestamp,
+                    detail: 'Sem confirmação; o comando pode ter sido executado. Não repetir automaticamente.',
+                  });
+                  delete user.inflight[id];
+                }
+              }
+              const index = user.commands.findIndex(command => (command.action === 'wake' ? 'relay' : 'agent') === role);
+              let command = {};
+              if (index >= 0) {
+                command = user.commands.splice(index, 1)[0];
+                user.inflight[command.id] = { role, expires: command.expires };
+              }
+              trimUser(user);
+              return { status: 200, binary: encodeCommand(command) };
+            });
+          }
+        }
+      } else if (path === '/api/status' && request.method === 'GET') {
+        const state = await store.read();
+        output = ok({ ready: true, registrationOpen: Object.keys(state.users).length < 500 });
+      } else if (path === '/api/state' && request.method === 'GET') {
+        const state = await store.read();
+        const auth = browserSession(request, state);
+        const user = auth?.user;
+        output = !auth
+          ? fail(401, 'Entre para acessar seu PC')
+          : ok({
+            metrics: user.metrics,
+            seen: user.seen,
+            relaySeen: user.relaySeen,
+            events: user.events,
+            results: user.results,
+            username: user.account.username,
+            deviceId: user.account.deviceId,
+          });
+      } else if (path === '/api/claim' && request.method === 'POST' && validInstaller(request)) {
+        let data;
+        try {
+          data = JSON.parse(body);
+        } catch {
+          output = fail(400, 'JSON inválido');
+        }
+        if (data) {
+          output = await store.transact(state => {
+            const timestamp = now();
+            state.claimAttempts = state.claimAttempts.filter(value => value > timestamp - 900);
+            if (state.claimAttempts.length >= 30) return fail(429, 'Muitas tentativas. Aguarde 15 minutos.');
+            state.claimAttempts.push(timestamp);
+            const codeHash = digest(normalizeCode(data.code));
+            let match = null;
+            for (const [id, user] of Object.entries(state.users)) {
+              if (user.pairExpires > timestamp && user.pairCodeHash && equal(codeHash, user.pairCodeHash)) {
+                match = { id, user };
+                break;
+              }
+            }
+            if (!match) return fail(404, 'Código inválido ou expirado');
+            const agent = secret();
+            const relay = secret();
+            match.user.agentHash = digest(agent);
+            match.user.relayHash = digest(relay);
+            match.user.pairCodeHash = null;
+            match.user.pairExpires = 0;
+            match.user.seen = 0;
+            match.user.relaySeen = 0;
+            match.user.commands = [];
+            match.user.inflight = {};
+            return ok({
+              config: {
+                server: origin,
+                token: match.id + '.' + agent,
+                allowShutdown: false,
+                allowScreenshot: false,
+                apps: [],
+              },
+              deviceId: match.user.account.deviceId,
+            });
+          });
+        }
+      } else if (request.method === 'POST' && path.startsWith('/api/') && validBrowser(request, origin)) {
+        let data;
+        try {
+          data = JSON.parse(body);
+        } catch {
+          output = fail(400, 'JSON inválido');
+        }
+        if (data) {
+          if (path === '/api/setup') {
+            const username = String(data.username || '').trim();
+            const key = normalizeUsername(username);
+            const password = data.password;
+            if (username.length < 3 || username.length > 64 || typeof password !== 'string' || password.length < 14 || password.length > 256) {
+              output = fail(400, 'Use um usuário de 3–64 caracteres e senha de pelo menos 14 caracteres');
+            } else {
+              const passwordData = await hashPassword(password);
+              output = await store.transact(state => {
+                const timestamp = now();
+                state.registrations = state.registrations.filter(value => value > timestamp - 3600);
+                if (state.registrations.length >= 20) return fail(429, 'Muitos cadastros. Tente novamente mais tarde.');
+                if (Object.keys(state.users).length >= 500) return fail(503, 'Limite de contas atingido.');
+                if (state.usernames[key]) return fail(409, 'Este usuário já existe.');
+                const id = randomBytes(12).toString('hex');
+                state.users[id] = emptyUser({
+                  username,
+                  ...passwordData,
+                  deviceId: secret().slice(0, 12),
+                });
+                state.usernames[key] = id;
+                state.registrations.push(timestamp);
+                return ok({ created: true });
+              });
+            }
+          } else if (path === '/api/login') {
+            const key = normalizeUsername(data.username);
+            const reserved = await store.transact(state => {
+              const timestamp = now();
+              const attempts = (state.loginAttempts[key] || []).filter(value => value > timestamp - 900);
+              if (attempts.length >= 5) {
+                state.loginAttempts[key] = attempts;
+                return false;
+              }
+              attempts.push(timestamp);
+              state.loginAttempts[key] = attempts;
+              return true;
+            });
+            if (!reserved) output = fail(429, 'Muitas tentativas. Aguarde 15 minutos');
+            else {
+              const state = await store.read();
+              const id = state.usernames[key];
+              const user = state.users[id];
+              const valid = user && await verify(data.password, user.account);
+              if (!valid) output = fail(401, 'Usuário ou senha incorretos');
+              else {
+                const token = secret();
+                output = await store.transact(current => {
+                  const account = current.users[id];
+                  if (!account) return fail(401, 'Conta indisponível');
+                  account.session = { hash: digest(token), expires: now() + 7 * 86400 };
+                  current.loginAttempts[key] = [];
+                  return {
+                    ...ok({ loggedIn: true }),
+                    cookie: cookie(id + '.' + token, 7 * 86400, secure),
+                  };
+                });
+              }
+            }
+          } else {
+            output = await store.transact(async state => {
+              const auth = browserSession(request, state);
+              if (!auth) return fail(401, 'Sessão expirada');
+              const user = trimUser(auth.user);
+              if (path === '/api/logout') {
+                user.session = null;
+                return { ...ok({ loggedOut: true }), cookie: cookie('', 0, secure) };
+              }
+              if (path === '/api/pair') {
+                if (!await verify(data.password, user.account)) return fail(403, 'Confirme sua senha');
+                if (now() - user.lastPair < 30) return fail(429, 'Aguarde alguns segundos para gerar outro código');
+                const code = pairingCode();
+                user.pairCodeHash = digest(code);
+                user.pairExpires = now() + 600;
+                user.lastPair = now();
+                return ok({ code, expiresIn: 600 });
+              }
+              if (path === '/api/command') {
+                if (!['wake', 'shutdown', 'cancel_shutdown', 'refresh', 'screenshot', 'open', 'close'].includes(data.action)) {
+                  return fail(400, 'Ação desconhecida');
+                }
+                if (['open', 'close'].includes(data.action)
+                  && !(user.metrics.apps || []).some(app => app.id === data.app)) {
+                  return fail(400, 'App não configurado no PC');
+                }
+                if (now() - (data.action === 'wake' ? user.relaySeen : user.seen) > 90) {
+                  return fail(409, data.action === 'wake'
+                    ? 'Relay offline. Configure WoL na rede do PC.'
+                    : 'PC sem contato recente');
+                }
+                user.commands = user.commands.filter(command => command.expires > now());
+                if (user.commands.length >= 4) return fail(429, 'Aguarde os comandos pendentes');
+                const command = {
+                  id: secret().slice(0, 32),
+                  action: data.action,
+                  app: data.app || '',
+                  expires: now() + 60,
+                };
+                user.commands.push(command);
+                return { status: 202, json: command };
+              }
+              return fail(404, 'Não encontrado');
+            });
+          }
+        }
+      } else {
+        output = fail(404, 'Não encontrado');
+      }
+
+      if (output.cookie) response.setHeader('Set-Cookie', output.cookie);
+      response.setHeader('Content-Type', output.jpeg
+        ? 'image/jpeg'
+        : output.binary
+          ? 'application/octet-stream'
+          : 'application/json');
+      response.writeHead(output.status);
+      response.end(output.binary || JSON.stringify(output.json));
+    } catch (error) {
+      console.error('MTR request failed:', error.name);
+      response.writeHead(503, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ error: 'Serviço indisponível. Verifique a configuração do servidor.' }));
+    }
+  };
+}

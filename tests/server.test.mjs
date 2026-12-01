@@ -1,13 +1,165 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { createApp, digest } from '../server/app.mjs';
+import { MemoryStore } from '../server/store.mjs';
+import { decodeReport } from '../server/wire.mjs';
 
-import{test}from'node:test';import assert from'node:assert/strict';import http from'node:http';import{createApp,hashPassword,digest}from'../server/app.mjs';import{MemoryStore}from'../server/store.mjs';import{decodeReport}from'../server/wire.mjs';
-const password='a-long-unique-test-passphrase';
-function frame(p={}){const b=Buffer.alloc(65);Buffer.from([78,77,84,1,1]).copy(b);[1700000000n,100n,16000000n,8000000n].forEach((v,i)=>b.writeBigUInt64BE(v,9+i*8));[12,24,1024].forEach((v,i)=>b.writeDoubleBE(v,41+i*8));const meta=Buffer.from(JSON.stringify({hardware:'Test CPU',apps:[{id:'test',name:'App',running:false}],...p}));const out=Buffer.concat([b,meta]);out.writeUInt32BE(out.length-9,5);return out}
-async function fixture(t){const store=new MemoryStore();const server=http.createServer();await new Promise(r=>server.listen(0,'127.0.0.1',r));const origin='http://127.0.0.1:'+server.address().port;server.on('request',createApp({store,setupKey:'s'.repeat(64),origin}));t.after(()=>server.close());async function request(path,data,cookie,extra={}){return fetch(origin+path,{method:data?'POST':'GET',headers:{...(data?{'Content-Type':'application/json','X-MTR-Request':'1'}:{}),...(cookie?{Cookie:cookie}:{}),...extra},...(data?{body:Buffer.isBuffer(data)?data:JSON.stringify(data)}:{})})}async function login(){return(await request('/api/login',{username:'owner',password})).headers.get('set-cookie').split(';')[0]}return{store,request,login,origin}}
-async function account(store){store.state.account={username:'owner',deviceId:'test',...await hashPassword(password)}}
-test('binary telemetry rejects truncation, trailing bytes, wrong version and oversize',()=>{const b=frame();assert.equal(decodeReport(b).metrics.cpu,12);for(const bad of[b.subarray(0,60),Buffer.concat([b,Buffer.from([0])]),Buffer.from(b)]){if(bad.length===b.length)bad[3]=2;assert.throws(()=>decodeReport(bad))}});
-test('setup is private, single use; protected data never anonymous',async t=>{const{request}=await fixture(t);assert.equal((await request('/api/state')).status,401);assert.equal((await request('/api/setup',{username:'owner',password,setupKey:'wrong'})).status,403);assert.equal((await request('/api/setup',{username:'owner',password,setupKey:'s'.repeat(64)})).status,200);assert.equal((await request('/api/setup',{username:'owner',password,setupKey:'s'.repeat(64)})).status,409)});
-test('login creates HttpOnly session, revokes older session and logout revokes current',async t=>{const{store,request,login}=await fixture(t);await account(store);let res=await request('/api/login',{username:'owner',password});assert.equal(res.status,200);assert.match(res.headers.get('set-cookie'),/HttpOnly/);assert.match(res.headers.get('set-cookie'),/SameSite=Strict/);const first=res.headers.get('set-cookie').split(';')[0],second=await login();assert.equal((await request('/api/state',null,first)).status,401);assert.equal((await request('/api/state',null,second)).status,200);assert.equal((await request('/api/logout',{},second,{'Origin':'https://evil.example'})).status,404);assert.equal((await request('/api/logout',{},second)).status,200);assert.equal((await request('/api/state',null,second)).status,401)});
-test('five failed passwords trigger durable rate limit',async t=>{const{store,request}=await fixture(t);await account(store);for(let i=0;i<5;i++)assert.equal((await request('/api/login',{username:'owner',password:'incorrect'})).status,401);assert.equal((await request('/api/login',{username:'owner',password})).status,429)});
-test('pairing, role isolation, allowlist, queue, result ack and no replay',async t=>{const{store,request,login}=await fixture(t);await account(store);const cookie=await login();assert.equal((await request('/api/pair',{password:'bad'},cookie)).status,403);const pair=await(await request('/api/pair',{password},cookie)).json();assert.notEqual(pair.config.token,pair.relayToken);assert.notEqual(store.state.agentHash,pair.config.token);const headers={'Content-Type':'application/octet-stream',Authorization:'Bearer '+pair.config.token};assert.equal((await request('/relay',frame(),null,headers)).status,401);assert.equal((await request('/agent',frame(),null,headers)).status,200);assert.equal((await request('/api/command',{action:'open',app:'unknown'},cookie)).status,400);assert.equal((await request('/api/command',{action:'shell'},cookie)).status,400);const queued=await(await request('/api/command',{action:'open',app:'test'},cookie)).json();let res=await request('/agent',frame(),null,headers);let buf=Buffer.from(await res.arrayBuffer());assert.equal(JSON.parse(buf.subarray(9)).id,queued.id);res=await request('/agent',frame({result:{id:queued.id,ok:true,detail:'Opened'}}),null,headers);buf=Buffer.from(await res.arrayBuffer());assert.deepEqual(JSON.parse(buf.subarray(9)),{});assert.equal(store.state.results.length,1);await request('/agent',frame({result:{id:queued.id,ok:true,detail:'Duplicate'}}),null,headers);assert.equal(store.state.results.length,1)});
-test('expired commands never reach agent; offline PC rejects commands',async t=>{const{store,request,login}=await fixture(t);await account(store);store.state.agentHash=digest('a'.repeat(64));store.state.commands=[{id:'expired',action:'shutdown',expires:1}];const cookie=await login();assert.equal((await request('/api/command',{action:'shutdown'},cookie)).status,409);const r=await request('/agent',frame(),null,{'Content-Type':'application/octet-stream',Authorization:'Bearer '+'a'.repeat(64)});assert.deepEqual(JSON.parse(Buffer.from(await r.arrayBuffer()).subarray(9)),{})});
-test('concurrent state mutations preserve all commands',async()=>{const s=new MemoryStore();await Promise.all(Array.from({length:40},(_,i)=>s.transact(st=>{st.commands.push({id:i})})));assert.equal(s.state.commands.length,40)});
+const password = 'a-long-unique-test-passphrase';
+
+function frame(payload = {}) {
+  const header = Buffer.alloc(65);
+  Buffer.from([78, 77, 84, 1, 1]).copy(header);
+  [1700000000n, 100n, 16000000n, 8000000n].forEach((value, index) => header.writeBigUInt64BE(value, 9 + index * 8));
+  [12, 24, 1024].forEach((value, index) => header.writeDoubleBE(value, 41 + index * 8));
+  const metadata = Buffer.from(JSON.stringify({ hardware: 'Test CPU', apps: [{ id: 'test', name: 'App', running: false }], ...payload }));
+  const output = Buffer.concat([header, metadata]);
+  output.writeUInt32BE(output.length - 9, 5);
+  return output;
+}
+
+async function fixture(t) {
+  const store = new MemoryStore();
+  const server = http.createServer();
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  server.on('request', createApp({ store, origin }));
+  t.after(() => server.close());
+
+  async function request(path, data, cookie, extra = {}) {
+    return fetch(origin + path, {
+      method: data === undefined ? 'GET' : 'POST',
+      headers: {
+        ...(data === undefined ? {} : { 'Content-Type': 'application/json', 'X-MTR-Request': '1' }),
+        ...(cookie ? { Cookie: cookie } : {}),
+        ...extra,
+      },
+      ...(data === undefined ? {} : { body: Buffer.isBuffer(data) ? data : JSON.stringify(data) }),
+    });
+  }
+
+  async function createAccount(username = 'owner') {
+    const response = await request('/api/setup', { username, password });
+    assert.equal(response.status, 200);
+  }
+
+  async function login(username = 'owner') {
+    const response = await request('/api/login', { username, password });
+    assert.equal(response.status, 200);
+    return response.headers.get('set-cookie').split(';')[0];
+  }
+
+  return { store, request, createAccount, login };
+}
+
+test('binary telemetry rejects truncation, trailing bytes and wrong version', () => {
+  const valid = frame();
+  assert.equal(decodeReport(valid).metrics.cpu, 12);
+  const wrongVersion = Buffer.from(valid);
+  wrongVersion[3] = 2;
+  for (const invalid of [valid.subarray(0, 60), Buffer.concat([valid, Buffer.from([0])]), wrongVersion]) {
+    assert.throws(() => decodeReport(invalid));
+  }
+});
+
+test('registration creates isolated accounts and rejects duplicate usernames', async t => {
+  const { request, createAccount, login } = await fixture(t);
+  assert.equal((await request('/api/state')).status, 401);
+  await createAccount('Owner');
+  assert.equal((await request('/api/setup', { username: 'owner', password })).status, 409);
+  await createAccount('Partner');
+  const first = await login('owner');
+  const second = await login('partner');
+  assert.equal((await request('/api/state', undefined, first)).status, 200);
+  assert.equal((await request('/api/state', undefined, second)).status, 200);
+});
+
+test('login creates HttpOnly session, revokes older session and logout revokes current', async t => {
+  const { request, createAccount, login } = await fixture(t);
+  await createAccount();
+  const response = await request('/api/login', { username: 'owner', password });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('set-cookie'), /HttpOnly/);
+  assert.match(response.headers.get('set-cookie'), /SameSite=Strict/);
+  const first = response.headers.get('set-cookie').split(';')[0];
+  const second = await login();
+  assert.equal((await request('/api/state', undefined, first)).status, 401);
+  assert.equal((await request('/api/state', undefined, second)).status, 200);
+  assert.equal((await request('/api/logout', {}, second, { Origin: 'https://evil.example' })).status, 404);
+  assert.equal((await request('/api/logout', {}, second)).status, 200);
+  assert.equal((await request('/api/state', undefined, second)).status, 401);
+});
+
+test('five failed passwords trigger durable rate limit', async t => {
+  const { request, createAccount } = await fixture(t);
+  await createAccount();
+  for (let index = 0; index < 5; index += 1) {
+    assert.equal((await request('/api/login', { username: 'owner', password: 'incorrect' })).status, 401);
+  }
+  assert.equal((await request('/api/login', { username: 'owner', password })).status, 429);
+});
+
+test('short pairing code is single-use and agent access is isolated', async t => {
+  const { store, request, createAccount, login } = await fixture(t);
+  await createAccount();
+  const cookie = await login();
+  assert.equal((await request('/api/pair', { password: 'bad' }, cookie)).status, 403);
+  const pair = await (await request('/api/pair', { password }, cookie)).json();
+  assert.match(pair.code, /^[A-Z2-9]{10}$/);
+  const claim = await request('/api/claim', { code: pair.code }, null, { 'X-MTR-Installer': '1' });
+  assert.equal(claim.status, 200);
+  const claimed = await claim.json();
+  assert.equal((await request('/api/claim', { code: pair.code }, null, { 'X-MTR-Installer': '1' })).status, 404);
+  const headers = { 'Content-Type': 'application/octet-stream', Authorization: `Bearer ${claimed.config.token}` };
+  assert.equal((await request('/relay', frame(), null, headers)).status, 401);
+  assert.equal((await request('/agent', frame(), null, headers)).status, 200);
+  const id = store.state.usernames.owner;
+  assert.notEqual(store.state.users[id].agentHash, claimed.config.token);
+});
+
+test('allowlist, queue, result acknowledgement and replay protection', async t => {
+  const { store, request, createAccount, login } = await fixture(t);
+  await createAccount();
+  const cookie = await login();
+  const pair = await (await request('/api/pair', { password }, cookie)).json();
+  const claimed = await (await request('/api/claim', { code: pair.code }, null, { 'X-MTR-Installer': '1' })).json();
+  const headers = { 'Content-Type': 'application/octet-stream', Authorization: `Bearer ${claimed.config.token}` };
+  await request('/agent', frame(), null, headers);
+  assert.equal((await request('/api/command', { action: 'open', app: 'unknown' }, cookie)).status, 400);
+  assert.equal((await request('/api/command', { action: 'shell' }, cookie)).status, 400);
+  const queued = await (await request('/api/command', { action: 'open', app: 'test' }, cookie)).json();
+  let response = await request('/agent', frame(), null, headers);
+  let command = JSON.parse(Buffer.from(await response.arrayBuffer()).subarray(9));
+  assert.equal(command.id, queued.id);
+  response = await request('/agent', frame({ result: { id: queued.id, ok: true, detail: 'Opened' } }), null, headers);
+  command = JSON.parse(Buffer.from(await response.arrayBuffer()).subarray(9));
+  assert.deepEqual(command, {});
+  const id = store.state.usernames.owner;
+  assert.equal(store.state.users[id].results.length, 1);
+  await request('/agent', frame({ result: { id: queued.id, ok: true, detail: 'Duplicate' } }), null, headers);
+  assert.equal(store.state.users[id].results.length, 1);
+});
+
+test('expired commands never reach agent and offline PCs reject commands', async t => {
+  const { store, request, createAccount, login } = await fixture(t);
+  await createAccount();
+  const cookie = await login();
+  const id = store.state.usernames.owner;
+  const token = 'a'.repeat(64);
+  store.state.users[id].agentHash = digest(token);
+  store.state.users[id].commands = [{ id: 'expired', action: 'shutdown', expires: 1 }];
+  assert.equal((await request('/api/command', { action: 'shutdown' }, cookie)).status, 409);
+  const response = await request('/agent', frame(), null, {
+    'Content-Type': 'application/octet-stream',
+    Authorization: `Bearer ${id}.${token}`,
+  });
+  assert.deepEqual(JSON.parse(Buffer.from(await response.arrayBuffer()).subarray(9)), {});
+});
+
+test('concurrent state mutations preserve all users', async () => {
+  const store = new MemoryStore();
+  await Promise.all(Array.from({ length: 40 }, (_, index) => store.transact(state => {
+    state.users[index] = { index };
+  })));
+  assert.equal(Object.keys(store.state.users).length, 40);
+});
